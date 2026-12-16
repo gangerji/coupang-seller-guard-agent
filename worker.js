@@ -479,6 +479,64 @@ x402 exact scheme, USDC on Base (eip155:8453). Unpaid requests return
 HTTP 402 with an \`accepts\` array. Discovery: ${base}/.well-known/x402
 `; }
 
+// ---------- MCP (JSON-RPC over HTTP) ----------
+const MCP_TOOLS = [
+  { name: "get_coupang_policy_rules", path: null, price: "Free",
+    description: "Get Coupang listing-quantity limit policy rules (effective 2026-12-14): cumulative option tiers, weekly new-option limit, 13-month unsold auto-deletion, zombie options. Free.",
+    inputSchema: { type: "object", properties: {} } },
+  { name: "audit_coupang_catalog", path: "/v1/audit", price: "$0.02",
+    description: "Audit a Coupang seller catalog against the listing-quantity limit policy: option-limit usage %, critical/zombie/heavy/ok classification with actions. Accepts products array or WING csv_base64/csv_text (CP949 or UTF-8). Price: $0.02 via x402 (USDC on Base).",
+    inputSchema: null },
+  { name: "generate_wing_cleanup_file", path: "/v1/cleanup-export", price: "$0.01",
+    description: "Generate a WING bulk cleanup CSV (base64, UTF-8 BOM) from audit items or products, filtered by classes (default critical+zombie). Price: $0.01 via x402 (USDC on Base).",
+    inputSchema: null },
+  { name: "check_listing_compliance", path: "/v1/compliance-check", price: "$0.01",
+    description: "Check Coupang listing compliance risk (product name, options, representative-image text/logo rule) and return a 0-100 risk score with issues and fixes. Price: $0.01 via x402 (USDC on Base).",
+    inputSchema: null },
+];
+for (const t of MCP_TOOLS) if (!t.inputSchema) t.inputSchema = SCHEMAS[t.path]?.input || { type: "object", properties: {} };
+function runMcpTool(name, args) {
+  if (name === "get_coupang_policy_rules") return POLICY;
+  if (name === "audit_coupang_catalog") return audit(args || {});
+  if (name === "check_listing_compliance") return complianceCheck(args || {});
+  if (name === "generate_wing_cleanup_file") {
+    const rows = cleanupRows(args || {});
+    return { filename: "wing_cleanup.csv", content_type: "text/csv; charset=utf-8",
+      rows: rows.length, content_base64: bytesToBase64(rowsToCSV(rows)) };
+  }
+  throw new Error(`unknown tool: ${name}`);
+}
+async function handleMcp(request, env, base) {
+  let rpc;
+  try { rpc = await request.json(); } catch { return json(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); }
+  const { id = null, method, params = {} } = rpc;
+  const reply = (result) => json(200, { jsonrpc: "2.0", id, result });
+  const fail = (code, message) => json(200, { jsonrpc: "2.0", id, error: { code, message } });
+  if (method === "initialize")
+    return reply({ protocolVersion: params.protocolVersion || "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "coupang-seller-guard", version: "1.0.0" } });
+  if (method === "notifications/initialized") return new Response(null, { status: 202, headers: CORS_HEADERS });
+  if (method === "ping") return reply({});
+  if (method === "tools/list")
+    return reply({ tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) });
+  if (method === "tools/call") {
+    const tool = MCP_TOOLS.find((t) => t.name === params.name);
+    if (!tool) return fail(-32602, `unknown tool: ${params.name}`);
+    if (tool.path) {
+      const [ok, why, status, detail] = await paymentOk(request, tool.path, env, base);
+      if (!ok) return status === 402 ? paymentRequired(tool.path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
+    }
+    try {
+      const data = runMcpTool(params.name, params.arguments || {});
+      return reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data });
+    } catch (e) {
+      return reply({ content: [{ type: "text", text: `Error: ${e.message}` }], isError: true });
+    }
+  }
+  return fail(-32601, `method not found: ${method}`);
+}
+
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
@@ -521,7 +579,7 @@ export default {
           version: "1.0.0",
           capabilities: [...Object.keys(DESCRIPTIONS), "/v1/policy"],
           endpoints: { policy: `${base}/v1/policy`, audit: `${base}/v1/audit`,
-            cleanup_export: `${base}/v1/cleanup-export`, compliance_check: `${base}/v1/compliance-check` },
+            cleanup_export: `${base}/v1/cleanup-export`, compliance_check: `${base}/v1/compliance-check`, mcp: `${base}/mcp` },
           payment: { protocol: "x402", network: network(env), asset: "USDC", payTo: env.PAY_TO_ADDRESS || "" },
         });
       if (path === "/llms.txt")
@@ -530,6 +588,7 @@ export default {
     }
 
     if (request.method === "POST") {
+      if (path === "/mcp") return handleMcp(request, env, base);
       if (!(path in PRICES)) return json(404, { error: "not found", path });
       const [ok, why, status, detail] = await paymentOk(request, path, env, base);
       if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
