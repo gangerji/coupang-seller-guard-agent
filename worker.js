@@ -384,7 +384,7 @@ function rowsToCSV(rows) {
 
 // ---------- x402 gate ----------
 function isSandbox(env) { return String(env.X402_SANDBOX ?? "false").toLowerCase() === "true"; }
-function network(env) { return env.X402_NETWORK || "base-mainnet"; }
+function network(env) { const n=String(env.X402_NETWORK||"base").toLowerCase(); return n==="base-mainnet"||n==="eip155:8453" ? "base" : n; }
 function configError(env) {
   // Production (default): fail fast/closed when required config is missing.
   if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false" || isSandbox(env)) return null;
@@ -406,16 +406,16 @@ function accepts(path, env, base) {
     payTo: env.PAY_TO_ADDRESS || "",
     maxTimeoutSeconds: 60,
     asset: USDC_BASE,
-    extra: { name: "USD Coin", version: "2", chainId: 8453 },
+    extra: { name: "USD Coin", version: "2" },
     outputSchema: {
       input: { type: "http", method: "POST", bodyType: "json", bodyFields: SCHEMAS[path]?.input?.properties || {} },
       output: SCHEMAS[path]?.output || { type: "object" },
     },
   }];
 }
-function paymentRequired(path, env, base, why) {
+function paymentRequired(path, env, base, why, detail) {
   return json(402, {
-    x402Version: 1, error: why, accepts: accepts(path, env, base),
+    x402Version: 1, error: why, ...(detail ? { facilitatorDetail: detail } : {}), accepts: accepts(path, env, base),
     discovery: { description: DESCRIPTIONS[path], input_schema: SCHEMAS[path]?.input, output_schema: SCHEMAS[path]?.output },
   });
 }
@@ -430,20 +430,22 @@ async function paymentOk(request, path, env, base) {
   if (!header) return [false, "payment required", 402];
   if (isSandbox(env)) return [header.trim() === "test-paid", "sandbox", 402];
   const facilitator = String(env.FACILITATOR_URL).replace(/\/$/, "");
-  const body = JSON.stringify({ paymentPayload: header, paymentRequirements: accepts(path, env, base)[0] });
+  let payload; try { payload = JSON.parse(atob(header)); } catch { return [false, "invalid X-PAYMENT header", 402, { stage: "decode" }]; }
+  if (payload.network === "base-mainnet") payload.network = "base";
+  const body = JSON.stringify({ x402Version: 1, paymentPayload: payload, paymentRequirements: accepts(path, env, base)[0] });
   try {
     const vResp = await fetch(`${facilitator}/verify`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body,
     });
-    const vData = await vResp.json().catch(() => null);
+    const vText = await vResp.text(); const vData = (()=>{try{return JSON.parse(vText)}catch{return null}})();
     if (!vResp.ok || !vData || vData.isValid !== true)
-      return [false, `facilitator rejected payment: ${vData?.invalidReason || `verify HTTP ${vResp.status}`}`, 402];
+      return [false, `facilitator rejected payment: ${vData?.invalidReason || `verify HTTP ${vResp.status}`}`, 402, { stage: "verify", status: vResp.status, body: vData ?? vText }];
     const sResp = await fetch(`${facilitator}/settle`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body,
     });
-    const sData = await sResp.json().catch(() => null);
+    const sText = await sResp.text(); const sData = (()=>{try{return JSON.parse(sText)}catch{return null}})();
     if (!sResp.ok || !sData || sData.success !== true)
-      return [false, `payment settlement failed: ${sData?.errorReason || sData?.error || `settle HTTP ${sResp.status}`}`, 402];
+      return [false, `payment settlement failed: ${sData?.errorReason || sData?.error || `settle HTTP ${sResp.status}`}`, 402, { stage: "settle", status: sResp.status, body: sData ?? sText }];
     return [true, "facilitator", 200];
   } catch (e) {
     return [false, `facilitator error: ${e.message}`, 502];
@@ -519,8 +521,8 @@ export default {
 
     if (request.method === "POST") {
       if (!(path in PRICES)) return json(404, { error: "not found", path });
-      const [ok, why, status] = await paymentOk(request, path, env, base);
-      if (!ok) return status === 402 ? paymentRequired(path, env, base, why) : json(status, { error: why });
+      const [ok, why, status, detail] = await paymentOk(request, path, env, base);
+      if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
 
       const raw = new Uint8Array(await request.arrayBuffer());
       let payload;
