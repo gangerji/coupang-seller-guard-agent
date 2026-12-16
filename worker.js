@@ -1,8 +1,9 @@
 // Coupang Seller Guard — Cloudflare Worker (single file, no dependencies)
 // Deploy: Cloudflare dashboard → Workers & Pages → Create → paste this file → Deploy.
-// Env vars (Settings → Variables): PAY_TO_ADDRESS (Base wallet for USDC),
-//   X402_SANDBOX="true" (test-paid header passes), X402_ENABLED="false" (dev only),
-//   FACILITATOR_URL (x402 facilitator base URL for /verify + /settle).
+// Env vars (Settings → Variables): PAY_TO_ADDRESS (Base wallet for USDC, required),
+//   FACILITATOR_URL (required in production), X402_NETWORK (default base-mainnet),
+//   PUBLIC_BASE_URL (absolute HTTPS base for discovery docs),
+//   X402_SANDBOX="true" (dev only; default false = real payments, fail-closed).
 // Policy verified 2026-12-17 against Coupang Developer Center notice
 // "Change in Listing Product Quantity Limit Policy" (effective 2026-12-14).
 
@@ -12,6 +13,42 @@ const DESCRIPTIONS = {
   "/v1/audit": "Coupang catalog audit: option-limit usage, 13-month unsold, zombie options ($0.02)",
   "/v1/cleanup-export": "WING cleanup file generation, CSV ($0.01)",
   "/v1/compliance-check": "Listing compliance risk check incl. thumbnail text rule ($0.01)",
+};
+
+
+const SCHEMAS = {
+  "/v1/audit": {
+    input: { type: "object", properties: {
+      tier_limit: { type: "integer", example: 10000 },
+      reference_date: { type: "string", example: "2026-12-17" },
+      products: { type: "array", items: { type: "object", properties: {
+        product_id: { type: "string" }, name: { type: "string" }, status: { type: "string" },
+        options_count: { type: "integer" }, last_sold_date: { type: "string" },
+        sales_90d: { type: "integer" }, has_text_on_thumb: { type: "boolean" } } } },
+      csv_base64: { type: "string", description: "Base64 WING export (CP949 or UTF-8)" },
+      csv_text: { type: "string" } } },
+    output: { type: "object", properties: {
+      total_options: { type: "integer" }, usage_pct: { type: "number" },
+      counts: { type: "object" }, cleanup_candidate_options: { type: "integer" },
+      items: { type: "array" } } },
+  },
+  "/v1/cleanup-export": {
+    input: { type: "object", properties: {
+      items: { type: "array" }, products: { type: "array" },
+      classes: { type: "array", items: { type: "string" }, example: ["critical", "zombie"] } } },
+    output: { type: "object", properties: {
+      filename: { type: "string" }, rows: { type: "integer" }, content_base64: { type: "string" } } },
+  },
+  "/v1/compliance-check": {
+    input: { type: "object", properties: {
+      product: { type: "object", properties: {
+        name: { type: "string" }, options_count: { type: "integer" },
+        has_text_on_thumb: { type: "boolean" }, status: { type: "string" } } },
+      products: { type: "array" } } },
+    output: { type: "object", properties: {
+      checked: { type: "integer" }, results: { type: "array", items: { type: "object", properties: {
+        risk_score: { type: "integer" }, risk_level: { type: "string" }, issues: { type: "array" } } } } } },
+  },
 };
 
 const POLICY = {
@@ -346,46 +383,74 @@ function rowsToCSV(rows) {
 }
 
 // ---------- x402 gate ----------
-function accepts(path, env) {
+function isSandbox(env) { return String(env.X402_SANDBOX ?? "false").toLowerCase() === "true"; }
+function network(env) { return env.X402_NETWORK || "base-mainnet"; }
+function configError(env) {
+  // Production (default): fail fast/closed when required config is missing.
+  if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false" || isSandbox(env)) return null;
+  const missing = [];
+  if (!env.PAY_TO_ADDRESS) missing.push("PAY_TO_ADDRESS");
+  if (!env.FACILITATOR_URL) missing.push("FACILITATOR_URL");
+  return missing.length
+    ? `server misconfigured: missing ${missing.join(", ")} (set them, or X402_SANDBOX=true for local testing)`
+    : null;
+}
+function accepts(path, env, base) {
   return [{
     scheme: "exact",
-    network: "base-mainnet",
+    network: network(env),
     maxAmountRequired: String(PRICES[path]),
-    resource: path,
+    resource: base ? `${base}${path}` : path,
     description: DESCRIPTIONS[path],
     mimeType: "application/json",
     payTo: env.PAY_TO_ADDRESS || "",
     maxTimeoutSeconds: 60,
     asset: USDC_BASE,
     extra: { name: "USD Coin", version: "2", chainId: 8453 },
+    outputSchema: {
+      input: { type: "http", method: "POST", bodyType: "json", bodyFields: SCHEMAS[path]?.input?.properties || {} },
+      output: SCHEMAS[path]?.output || { type: "object" },
+    },
   }];
 }
+function paymentRequired(path, env, base, why) {
+  return json(402, {
+    x402Version: 1, error: why, accepts: accepts(path, env, base),
+    discovery: { description: DESCRIPTIONS[path], input_schema: SCHEMAS[path]?.input, output_schema: SCHEMAS[path]?.output },
+  });
+}
 
-async function paymentOk(request, path, env) {
-  if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false") return [true, "disabled"];
+// Returns [ok, reason, httpStatusIfNotOk]. Fail-closed: any facilitator
+// problem (non-2xx, invalid, settle failure, network error) blocks the call.
+async function paymentOk(request, path, env, base) {
+  if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false") return [true, "disabled", 200];
+  const cfg = configError(env);
+  if (cfg) return [false, cfg, 500];
   const header = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT") || "";
-  if (!header) return [false, "payment required"];
-  if (String(env.X402_SANDBOX ?? "").toLowerCase() === "true")
-    return [header.trim() === "test-paid", "sandbox"];
-  const facilitator = String(env.FACILITATOR_URL || "").replace(/\/$/, "");
-  if (!facilitator) return [false, "FACILITATOR_URL not configured; cannot verify payment"];
-  const body = JSON.stringify({ paymentPayload: header, paymentRequirements: accepts(path, env)[0] });
+  if (!header) return [false, "payment required", 402];
+  if (isSandbox(env)) return [header.trim() === "test-paid", "sandbox", 402];
+  const facilitator = String(env.FACILITATOR_URL).replace(/\/$/, "");
+  const body = JSON.stringify({ paymentPayload: header, paymentRequirements: accepts(path, env, base)[0] });
   try {
-    for (const step of ["verify", "settle"]) {
-      const resp = await fetch(`${facilitator}/${step}`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body,
-      });
-      const data = await resp.json();
-      if (step === "verify" && !data.isValid)
-        return [false, `facilitator rejected payment: ${data.invalidReason || "unknown"}`];
-    }
-    return [true, "facilitator"];
+    const vResp = await fetch(`${facilitator}/verify`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body,
+    });
+    const vData = await vResp.json().catch(() => null);
+    if (!vResp.ok || !vData || vData.isValid !== true)
+      return [false, `facilitator rejected payment: ${vData?.invalidReason || `verify HTTP ${vResp.status}`}`, 402];
+    const sResp = await fetch(`${facilitator}/settle`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body,
+    });
+    const sData = await sResp.json().catch(() => null);
+    if (!sResp.ok || !sData || sData.success !== true)
+      return [false, `payment settlement failed: ${sData?.errorReason || sData?.error || `settle HTTP ${sResp.status}`}`, 402];
+    return [true, "facilitator", 200];
   } catch (e) {
-    return [false, `facilitator error: ${e.message}`];
+    return [false, `facilitator error: ${e.message}`, 502];
   }
 }
 
-const LLMS_TXT = `# Coupang Seller Guard Agent API
+function llmsTxt(base) { return `# Coupang Seller Guard Agent API
 
 Diagnoses Coupang (Korea) seller catalogs against the 2026-12-14 listing
 quantity limit policy: cumulative option limits (10,000-500,000 by tier),
@@ -394,23 +459,23 @@ weekly 1,000 new options, 13-month unsold auto-deletion, zombie
 representative-image text/logo enforcement.
 
 ## Endpoints
-- GET /v1/policy — free. Policy rules JSON.
-- POST /v1/audit — $0.02 USDC via x402 (Base). Body: {"tier_limit":10000,
+- GET ${base}/v1/policy — free. Policy rules JSON.
+- POST ${base}/v1/audit — $0.02 USDC via x402 (Base). Body: {"tier_limit":10000,
   "reference_date":"2026-12-17","products":[{product_id,name,status,
   options_count,last_sold_date,sales_90d,has_text_on_thumb}]} or
   {"csv_base64":"..."} (CP949 or UTF-8 WING export). Returns usage %,
   per-class counts (critical/zombie/heavy/ok) and sorted items with actions.
-- POST /v1/cleanup-export — $0.01. Body: audit items or products +
+- POST ${base}/v1/cleanup-export — $0.01. Body: audit items or products +
   {"classes":["critical","zombie"]}. Returns base64 UTF-8 BOM CSV
   for WING bulk cleanup (add ?download=1 for the raw file).
-- POST /v1/compliance-check — $0.01. Body: {"product":{name,
+- POST ${base}/v1/compliance-check — $0.01. Body: {"product":{name,
   options_count,has_text_on_thumb,status}}. Returns risk score 0-100,
   issues and fixes.
 
 ## Payment
 x402 exact scheme, USDC on Base (eip155:8453). Unpaid requests return
-HTTP 402 with an \`accepts\` array. Discovery: /.well-known/x402
-`;
+HTTP 402 with an \`accepts\` array. Discovery: ${base}/.well-known/x402
+`; }
 
 function json(code, obj) {
   return new Response(JSON.stringify(obj), {
@@ -422,16 +487,18 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
-    const base = env.PUBLIC_BASE_URL || url.origin;
+    const base = String(env.PUBLIC_BASE_URL || url.origin).replace(/\/$/, "");
 
     if (request.method === "GET") {
       if (path === "/" || path === "/health")
         return json(200, { service: "coupang-seller-guard", ok: true, policy_effective_date: POLICY.effective_date });
+      if (path === "/policy")
+        return new Response(null, { status: 301, headers: { Location: `${base}/v1/policy` } });
       if (path === "/v1/policy") return json(200, POLICY);
       if (path === "/.well-known/x402")
         return json(200, {
           x402Version: 1,
-          resources: Object.keys(PRICES).map((p) => ({ resource: `${base}${p}`, method: "POST", accepts: accepts(p, env) })),
+          resources: Object.keys(PRICES).map((p) => ({ resource: `${base}${p}`, method: "POST", description: DESCRIPTIONS[p], accepts: accepts(p, env, base) })),
           free: [{ resource: `${base}/v1/policy`, method: "GET" }],
         });
       if (path === "/.well-known/agent-card.json")
@@ -441,17 +508,19 @@ export default {
           url: base,
           version: "1.0.0",
           capabilities: [...Object.keys(DESCRIPTIONS), "/v1/policy"],
-          payment: { protocol: "x402", network: "base-mainnet", asset: "USDC" },
+          endpoints: { policy: `${base}/v1/policy`, audit: `${base}/v1/audit`,
+            cleanup_export: `${base}/v1/cleanup-export`, compliance_check: `${base}/v1/compliance-check` },
+          payment: { protocol: "x402", network: network(env), asset: "USDC", payTo: env.PAY_TO_ADDRESS || "" },
         });
       if (path === "/llms.txt")
-        return new Response(LLMS_TXT, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+        return new Response(llmsTxt(base), { headers: { "Content-Type": "text/plain; charset=utf-8" } });
       return json(404, { error: "not found", path });
     }
 
     if (request.method === "POST") {
       if (!(path in PRICES)) return json(404, { error: "not found", path });
-      const [ok, why] = await paymentOk(request, path, env);
-      if (!ok) return json(402, { x402Version: 1, error: why, accepts: accepts(path, env) });
+      const [ok, why, status] = await paymentOk(request, path, env, base);
+      if (!ok) return status === 402 ? paymentRequired(path, env, base, why) : json(status, { error: why });
 
       const raw = new Uint8Array(await request.arrayBuffer());
       let payload;
