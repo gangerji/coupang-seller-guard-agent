@@ -479,9 +479,16 @@ x402 exact scheme, USDC on Base (eip155:8453). Unpaid requests return
 HTTP 402 with an \`accepts\` array. Discovery: ${base}/.well-known/x402
 `; }
 
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type,X-PAYMENT,PAYMENT-SIGNATURE",
+  "Access-Control-Expose-Headers": "X-PAYMENT-RESPONSE",
+};
+
 function json(code, obj) {
   return new Response(JSON.stringify(obj), {
-    status: code, headers: { "Content-Type": "application/json; charset=utf-8" },
+    status: code, headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS },
   });
 }
 
@@ -491,11 +498,14 @@ export default {
     const path = url.pathname;
     const base = String(env.PUBLIC_BASE_URL || url.origin).replace(/\/$/, "");
 
+    if (request.method === "OPTIONS")
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+
     if (request.method === "GET") {
       if (path === "/" || path === "/health")
         return json(200, { service: "coupang-seller-guard", ok: true, policy_effective_date: POLICY.effective_date });
       if (path === "/policy")
-        return new Response(null, { status: 301, headers: { Location: `${base}/v1/policy` } });
+        return new Response(null, { status: 301, headers: { Location: `${base}/v1/policy`, ...CORS_HEADERS } });
       if (path === "/v1/policy") return json(200, POLICY);
       if (path === "/.well-known/x402")
         return json(200, {
@@ -515,7 +525,7 @@ export default {
           payment: { protocol: "x402", network: network(env), asset: "USDC", payTo: env.PAY_TO_ADDRESS || "" },
         });
       if (path === "/llms.txt")
-        return new Response(llmsTxt(base), { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+        return new Response(llmsTxt(base), { headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS_HEADERS } });
       return json(404, { error: "not found", path });
     }
 
@@ -543,6 +553,7 @@ export default {
             headers: {
               "Content-Type": "text/csv; charset=utf-8",
               "Content-Disposition": 'attachment; filename="wing_cleanup.csv"',
+              ...CORS_HEADERS,
             },
           });
         return json(200, {
