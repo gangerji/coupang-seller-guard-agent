@@ -468,17 +468,35 @@ function paymentRequired(path, env, base, why, detail) {
   });
 }
 
-// Returns [ok, reason, httpStatusIfNotOk]. Fail-closed: any facilitator
-// problem (non-2xx, invalid, settle failure, network error) blocks the call.
-async function paymentOk(request, path, env, base) {
-  if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false") return [true, "disabled", 200];
+function x402Enabled(env) { return String(env.X402_ENABLED ?? "true").toLowerCase() !== "false"; }
+function hasPaymentHeader(request) {
+  return !!(request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT"));
+}
+// Input validation for paid endpoints, run after the unpaid-probe 402
+// check but before payment verify/settle so invalid paid requests get
+// 400 and are never charged.
+function validatePaidInput(path, payload) {
+  if (!payload || typeof payload !== "object") throw new Error("JSON object body required");
+  if (path === "/v1/audit") extractProducts(payload);
+  else if (path === "/v1/cleanup-export" && !Array.isArray(payload.items)) extractProducts(payload);
+  // compliance-check accepts product / products / a bare product object.
+}
+// Verify only; settlement is deferred until input validation and the tool
+// run have succeeded, so invalid requests are never charged.
+// Returns [ok, reason, httpStatusIfNotOk, detail, settle] where settle is
+// an async () => [ok, reason, httpStatusIfNotOk, detail]. Fail-closed: any
+// facilitator problem (non-2xx, invalid, settle failure, network error)
+// blocks the call.
+async function paymentVerify(request, path, env, base) {
+  const noopSettle = async () => [true, "no-settle", 200, null];
+  if (!x402Enabled(env)) return [true, "disabled", 200, null, noopSettle];
   const cfg = configError(env);
-  if (cfg) return [false, cfg, 500];
+  if (cfg) return [false, cfg, 500, null, null];
   const header = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT") || "";
-  if (!header) return [false, "payment required", 402];
-  if (isSandbox(env)) return [header.trim() === "test-paid", "sandbox", 402];
+  if (!header) return [false, "payment required", 402, null, null];
+  if (isSandbox(env)) return [header.trim() === "test-paid", "sandbox", 402, null, noopSettle];
   const facilitator = String(env.FACILITATOR_URL).replace(/\/$/, "");
-  let payload; try { payload = JSON.parse(atob(header)); } catch { return [false, "invalid X-PAYMENT header", 402, { stage: "decode" }]; }
+  let payload; try { payload = JSON.parse(atob(header)); } catch { return [false, "invalid X-PAYMENT header", 402, { stage: "decode" }, null]; }
   if (payload.network === "base-mainnet") payload.network = "base";
   const body = JSON.stringify({ x402Version: 1, paymentPayload: payload, paymentRequirements: accepts(path, env, base)[0] });
   try {
@@ -487,17 +505,24 @@ async function paymentOk(request, path, env, base) {
     });
     const vText = await vResp.text(); const vData = (()=>{try{return JSON.parse(vText)}catch{return null}})();
     if (!vResp.ok || !vData || vData.isValid !== true)
-      return [false, `facilitator rejected payment: ${vData?.invalidReason || `verify HTTP ${vResp.status}`}`, 402, { stage: "verify", status: vResp.status, body: vData ?? vText }];
-    const sResp = await fetch(`${facilitator}/settle`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body,
-    });
-    const sText = await sResp.text(); const sData = (()=>{try{return JSON.parse(sText)}catch{return null}})();
-    if (!sResp.ok || !sData || sData.success !== true)
-      return [false, `payment settlement failed: ${sData?.errorReason || sData?.error || `settle HTTP ${sResp.status}`}`, 402, { stage: "settle", status: sResp.status, body: sData ?? sText }];
-    return [true, "facilitator", 200];
+      return [false, `facilitator rejected payment: ${vData?.invalidReason || `verify HTTP ${vResp.status}`}`, 402, { stage: "verify", status: vResp.status, body: vData ?? vText }, null];
   } catch (e) {
-    return [false, `facilitator error: ${e.message}`, 502];
+    return [false, `facilitator error: ${e.message}`, 502, null, null];
   }
+  const settle = async () => {
+    try {
+      const sResp = await fetch(`${facilitator}/settle`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body,
+      });
+      const sText = await sResp.text(); const sData = (()=>{try{return JSON.parse(sText)}catch{return null}})();
+      if (!sResp.ok || !sData || sData.success !== true)
+        return [false, `payment settlement failed: ${sData?.errorReason || sData?.error || `settle HTTP ${sResp.status}`}`, 402, { stage: "settle", status: sResp.status, body: sData ?? sText }];
+      return [true, "facilitator", 200, null];
+    } catch (e) {
+      return [false, `facilitator error: ${e.message}`, 502, null];
+    }
+  };
+  return [true, "facilitator", 200, null, settle];
 }
 
 function llmsTxt(base) { return `# Coupang Seller Guard Agent API
@@ -570,17 +595,28 @@ async function handleMcp(request, env, base) {
   if (method === "tools/call") {
     const tool = MCP_TOOLS.find((t) => t.name === params.name);
     if (!tool) return fail(-32602, `unknown tool: ${params.name}`);
-    let idemKey = null;
+    let idemKey = null, settle = null;
     if (tool.path) {
       try { idemKey = idempotencyKey(request, `/mcp:${params.name}`); }
       catch (e) { return json(400, { jsonrpc: "2.0", id, error: { code: -32602, message: e.message } }); }
       const cached = idempotencyGet(idemKey);
       if (cached) return cached;
-      const [ok, why, status, detail] = await paymentOk(request, tool.path, env, base);
+      // Unpaid probe (incl. empty/invalid arguments) gets the 402
+      // challenge before any input validation.
+      if (x402Enabled(env) && !hasPaymentHeader(request))
+        return paymentRequired(tool.path, env, base, "payment required");
+      try { validatePaidInput(tool.path, params.arguments || {}); }
+      catch (e) { return json(400, { jsonrpc: "2.0", id, error: { code: -32602, message: e.message } }); }
+      const [ok, why, status, detail, settleFn] = await paymentVerify(request, tool.path, env, base);
       if (!ok) return status === 402 ? paymentRequired(tool.path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
+      settle = settleFn;
     }
     try {
       const data = runMcpTool(params.name, params.arguments || {});
+      if (settle) {
+        const [sOk, sWhy, sStatus, sDetail] = await settle();
+        if (!sOk) return sStatus === 402 ? paymentRequired(tool.path, env, base, sWhy, sDetail) : json(sStatus, { error: sWhy, ...(sDetail ? { facilitatorDetail: sDetail } : {}) });
+      }
       return await idempotencyStore(idemKey,
         reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data }));
     } catch (e) {
@@ -689,8 +725,10 @@ export default {
       catch (e) { return json(400, { error: e.message }); }
       const cached = idempotencyGet(idemKey);
       if (cached) return cached;
-      const [ok, why, status, detail] = await paymentOk(request, path, env, base);
-      if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
+      // Unpaid probe (empty/invalid body included) gets the 402 challenge
+      // before body parsing or input validation.
+      if (x402Enabled(env) && !hasPaymentHeader(request))
+        return paymentRequired(path, env, base, "payment required");
 
       const raw = new Uint8Array(await request.arrayBuffer());
       let payload;
@@ -700,29 +738,39 @@ export default {
       } catch {
         payload = { csv_text: decodeCSVBytes(raw) }; // raw CSV body support for /v1/audit
       }
+      try { validatePaidInput(path, payload); }
+      catch (e) { return json(400, { error: e.message }); }
+      const [ok, why, status, detail, settle] = await paymentVerify(request, path, env, base);
+      if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
+      let response;
       try {
-        if (path === "/v1/audit") return await idempotencyStore(idemKey, json(200, audit(payload)));
-        if (path === "/v1/compliance-check") return await idempotencyStore(idemKey, json(200, complianceCheck(payload)));
-        // cleanup-export (CSV only in Worker build)
-        const rows = cleanupRows(payload);
-        const data = rowsToCSV(rows);
-        if (url.searchParams.get("download") === "1")
-          return await idempotencyStore(idemKey, new Response(data, {
-            headers: {
-              "Content-Type": "text/csv; charset=utf-8",
-              "Content-Disposition": 'attachment; filename="wing_cleanup.csv"',
-              ...CORS_HEADERS,
-            },
-          }));
-        return await idempotencyStore(idemKey, json(200, {
-          filename: "wing_cleanup.csv",
-          content_type: "text/csv; charset=utf-8",
-          rows: rows.length,
-          content_base64: bytesToBase64(data),
-        }));
+        if (path === "/v1/audit") response = json(200, audit(payload));
+        else if (path === "/v1/compliance-check") response = json(200, complianceCheck(payload));
+        else {
+          // cleanup-export (CSV only in Worker build)
+          const rows = cleanupRows(payload);
+          const data = rowsToCSV(rows);
+          response = url.searchParams.get("download") === "1"
+            ? new Response(data, {
+                headers: {
+                  "Content-Type": "text/csv; charset=utf-8",
+                  "Content-Disposition": 'attachment; filename="wing_cleanup.csv"',
+                  ...CORS_HEADERS,
+                },
+              })
+            : json(200, {
+                filename: "wing_cleanup.csv",
+                content_type: "text/csv; charset=utf-8",
+                rows: rows.length,
+                content_base64: bytesToBase64(data),
+              });
+        }
       } catch (e) {
         return json(400, { error: e.message });
       }
+      const [sOk, sWhy, sStatus, sDetail] = await settle();
+      if (!sOk) return sStatus === 402 ? paymentRequired(path, env, base, sWhy, sDetail) : json(sStatus, { error: sWhy, ...(sDetail ? { facilitatorDetail: sDetail } : {}) });
+      return await idempotencyStore(idemKey, response);
     }
 
     return json(405, { error: "method not allowed" });
