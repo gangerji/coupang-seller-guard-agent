@@ -522,13 +522,19 @@ async function handleMcp(request, env, base) {
   if (method === "tools/call") {
     const tool = MCP_TOOLS.find((t) => t.name === params.name);
     if (!tool) return fail(-32602, `unknown tool: ${params.name}`);
+    let idemKey = null;
     if (tool.path) {
+      try { idemKey = idempotencyKey(request, `/mcp:${params.name}`); }
+      catch (e) { return json(400, { jsonrpc: "2.0", id, error: { code: -32602, message: e.message } }); }
+      const cached = idempotencyGet(idemKey);
+      if (cached) return cached;
       const [ok, why, status, detail] = await paymentOk(request, tool.path, env, base);
       if (!ok) return status === 402 ? paymentRequired(tool.path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
     }
     try {
       const data = runMcpTool(params.name, params.arguments || {});
-      return reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data });
+      return await idempotencyStore(idemKey,
+        reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data }));
     } catch (e) {
       return reply({ content: [{ type: "text", text: `Error: ${e.message}` }], isError: true });
     }
@@ -540,9 +546,48 @@ async function handleMcp(request, env, base) {
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type,X-PAYMENT,PAYMENT-SIGNATURE",
-  "Access-Control-Expose-Headers": "X-PAYMENT-RESPONSE",
+  "Access-Control-Allow-Headers": "Content-Type,X-PAYMENT,PAYMENT-SIGNATURE,Idempotency-Key",
+  "Access-Control-Expose-Headers": "X-PAYMENT-RESPONSE,X-Idempotent-Replay",
 };
+
+// ---------- idempotency (in-memory, per isolate) ----------
+// Same Idempotency-Key + path within TTL returns the cached paid success
+// response instead of settling payment again. Only 200 responses that went
+// through the payment gate are stored.
+const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+const idempotencyCache = new Map(); // key -> {expires, status, contentType, disposition, body(ArrayBuffer)}
+function idempotencyKey(request, scope) {
+  const raw = (request.headers.get("Idempotency-Key") || "").trim();
+  if (!raw) return null;
+  if (raw.length > 255) throw new Error("Idempotency-Key too long (max 255 chars)");
+  return `${scope}\n${raw}`;
+}
+function idempotencyGet(key) {
+  if (!key) return null;
+  const hit = idempotencyCache.get(key);
+  if (!hit) return null;
+  if (hit.expires <= Date.now()) { idempotencyCache.delete(key); return null; }
+  return new Response(hit.body, {
+    status: hit.status,
+    headers: { "Content-Type": hit.contentType, "X-Idempotent-Replay": "true",
+      ...(hit.disposition ? { "Content-Disposition": hit.disposition } : {}), ...CORS_HEADERS },
+  });
+}
+async function idempotencyStore(key, response) {
+  if (!key || response.status !== 200) return response;
+  const body = await response.clone().arrayBuffer();
+  if (idempotencyCache.size >= 1000) {
+    const now = Date.now();
+    for (const [k, v] of idempotencyCache) if (v.expires <= now) idempotencyCache.delete(k);
+    while (idempotencyCache.size >= 1000) idempotencyCache.delete(idempotencyCache.keys().next().value);
+  }
+  idempotencyCache.set(key, {
+    expires: Date.now() + IDEMPOTENCY_TTL_MS, status: response.status,
+    contentType: response.headers.get("Content-Type") || "application/json; charset=utf-8",
+    disposition: response.headers.get("Content-Disposition"), body,
+  });
+  return response;
+}
 
 function json(code, obj) {
   return new Response(JSON.stringify(obj), {
@@ -590,6 +635,11 @@ export default {
     if (request.method === "POST") {
       if (path === "/mcp") return handleMcp(request, env, base);
       if (!(path in PRICES)) return json(404, { error: "not found", path });
+      let idemKey;
+      try { idemKey = idempotencyKey(request, path); }
+      catch (e) { return json(400, { error: e.message }); }
+      const cached = idempotencyGet(idemKey);
+      if (cached) return cached;
       const [ok, why, status, detail] = await paymentOk(request, path, env, base);
       if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
 
@@ -602,25 +652,25 @@ export default {
         payload = { csv_text: decodeCSVBytes(raw) }; // raw CSV body support for /v1/audit
       }
       try {
-        if (path === "/v1/audit") return json(200, audit(payload));
-        if (path === "/v1/compliance-check") return json(200, complianceCheck(payload));
+        if (path === "/v1/audit") return await idempotencyStore(idemKey, json(200, audit(payload)));
+        if (path === "/v1/compliance-check") return await idempotencyStore(idemKey, json(200, complianceCheck(payload)));
         // cleanup-export (CSV only in Worker build)
         const rows = cleanupRows(payload);
         const data = rowsToCSV(rows);
         if (url.searchParams.get("download") === "1")
-          return new Response(data, {
+          return await idempotencyStore(idemKey, new Response(data, {
             headers: {
               "Content-Type": "text/csv; charset=utf-8",
               "Content-Disposition": 'attachment; filename="wing_cleanup.csv"',
               ...CORS_HEADERS,
             },
-          });
-        return json(200, {
+          }));
+        return await idempotencyStore(idemKey, json(200, {
           filename: "wing_cleanup.csv",
           content_type: "text/csv; charset=utf-8",
           rows: rows.length,
           content_base64: bytesToBase64(data),
-        });
+        }));
       } catch (e) {
         return json(400, { error: e.message });
       }
