@@ -382,6 +382,54 @@ function rowsToCSV(rows) {
   return new TextEncoder().encode("\uFEFF" + lines.join("\r\n") + "\r\n");
 }
 
+
+// ---------- OpenAPI (x402scan discovery) ----------
+function paymentInfo(path, env) {
+  return {
+    price: { mode: "fixed", currency: "USD", amount: (PRICES[path] / 1e6).toFixed(6) },
+    protocols: [{ x402: { scheme: "exact", network: network(env), payTo: env.PAY_TO_ADDRESS || "", asset: USDC_BASE } }],
+  };
+}
+function openApiDoc(env, base) {
+  const ops = {
+    "/v1/audit": ["audit_coupang_catalog", { tier_limit: 10000, reference_date: "2026-12-17", products: [{ product_id: "123", name: "Example", status: "판매중", options_count: 12, last_sold_date: "2025-01-01", sales_90d: 0, has_text_on_thumb: false }] }],
+    "/v1/cleanup-export": ["generate_wing_cleanup_file", { classes: ["critical", "zombie"], products: [{ product_id: "123", name: "Example", status: "품절", options_count: 12, last_sold_date: "2025-01-01" }] }],
+    "/v1/compliance-check": ["check_listing_compliance", { product: { name: "Example", options_count: 12, has_text_on_thumb: false, status: "판매중" } }],
+  };
+  const paths = {};
+  for (const [path, [operationId, example]] of Object.entries(ops)) {
+    paths[path] = { post: {
+      operationId, summary: DESCRIPTIONS[path], tags: ["Coupang Seller Guard"],
+      "x-payment-info": paymentInfo(path, env),
+      requestBody: { required: true, content: { "application/json": { schema: SCHEMAS[path].input, example } } },
+      responses: {
+        "200": { description: "OK", content: { "application/json": { schema: SCHEMAS[path].output } } },
+        "400": { description: "Bad Request" },
+        "402": { description: "Payment Required" },
+      },
+    } };
+  }
+  for (const [path, summary] of [
+    ["/v1/policy", "Free. Coupang listing-quantity limit policy rules (effective 2026-12-14)."],
+    ["/health", "Free. Health check."],
+    ["/.well-known/x402", "Free. x402 discovery document."],
+    ["/.well-known/agent-card.json", "Free. Agent card."],
+    ["/llms.txt", "Free. LLM-readable service summary."],
+    ["/openapi.json", "Free. This OpenAPI document."],
+  ]) paths[path] = { get: { operationId: "get_" + path.replace(/[^a-z0-9]+/gi, "_"), summary,
+    "x-free": true,
+    responses: { "200": { description: "OK" } } } };
+  return {
+    openapi: "3.1.0",
+    info: { title: "Coupang Seller Guard", version: "1.0.0",
+      description: "Coupang (Korea) seller catalog audit against the 2026-12-14 listing-quantity limit policy. Paid per call via x402 (USDC on Base).",
+      "x-guidance": "Start with GET /v1/policy (free) for the policy rules. Paid tools: POST /v1/audit ($0.02; products array or WING csv_base64/csv_text, CP949 or UTF-8), POST /v1/cleanup-export ($0.01; audit items or products + classes), POST /v1/compliance-check ($0.01; product or products). Unpaid requests return HTTP 402 with x402 accepts; pay USDC on Base and retry with the X-PAYMENT header. An Idempotency-Key header makes retries safe. MCP is also available at POST /mcp." },
+    servers: [{ url: base }],
+    ...(env.PAY_TO_ADDRESS ? { "x-discovery": { ownershipProofs: [env.PAY_TO_ADDRESS] } } : {}),
+    paths,
+  };
+}
+
 // ---------- x402 gate ----------
 function isSandbox(env) { return String(env.X402_SANDBOX ?? "false").toLowerCase() === "true"; }
 function network(env) { const n=String(env.X402_NETWORK||"base").toLowerCase(); return n==="base-mainnet"||n==="eip155:8453" ? "base" : n; }
@@ -610,11 +658,12 @@ export default {
       if (path === "/policy")
         return new Response(null, { status: 301, headers: { Location: `${base}/v1/policy`, ...CORS_HEADERS } });
       if (path === "/v1/policy") return json(200, POLICY);
+      if (path === "/openapi.json") return json(200, openApiDoc(env, base));
       if (path === "/.well-known/x402")
         return json(200, {
-          x402Version: 1,
-          resources: Object.keys(PRICES).map((p) => ({ resource: `${base}${p}`, method: "POST", description: DESCRIPTIONS[p], accepts: accepts(p, env, base) })),
-          free: [{ resource: `${base}/v1/policy`, method: "GET" }],
+          version: 1, x402Version: 1,
+          resources: Object.keys(PRICES).map((p) => `${base}${p}`),
+          ...(env.PAY_TO_ADDRESS ? { ownershipProofs: [env.PAY_TO_ADDRESS] } : {}),
         });
       if (path === "/.well-known/agent-card.json")
         return json(200, {
