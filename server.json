@@ -1,0 +1,17 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.gangerji/coupang-seller-guard-agent",
+  "title": "Coupang Seller Guard",
+  "description": "Coupang seller catalog audit and pre-registration listing preflight, paid via x402.",
+  "version": "1.1.0",
+  "repository": {
+    "url": "https://github.com/gangerji/coupang-seller-guard-agent",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://coupang-seller-guard.carisdevil.workers.dev/mcp"
+    }
+  ]
+}
